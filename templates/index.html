@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PDF Editor - Mask Numbers</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        .container { max-width: 1200px; margin: 0 auto; }
+        .controls { margin-bottom: 20px; padding: 10px; background: #f0f0f0; border-radius: 5px; }
+        #pdf-container { position: relative; border: 1px solid #ccc; display: inline-block; overflow: auto; max-width: 100%; max-height: 80vh; }
+        #pdf-canvas { display: block; }
+        #overlay { position: absolute; top: 0; left: 0; z-index: 10; cursor: crosshair; }
+        #boxes-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 20; }
+        .box { position: absolute; border: 2px dashed red; background: rgba(255,0,0,0.1); pointer-events: none; }
+        .box-close { position: absolute; top: -10px; right: -10px; background: red; color: white; border-radius: 50%; width: 20px; height: 20px; text-align: center; line-height: 18px; cursor: pointer; pointer-events: auto; font-size: 14px; font-weight: bold; user-select: none; }
+        .box-close:hover { background: darkred; }
+        button { padding: 8px 16px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:hover { background: #0056b3; }
+        .hidden { display: none; }
+        #page-controls { margin-top: 10px; }
+        .navbar { background: #333; overflow: hidden; margin-bottom: 20px; border-radius: 5px; }
+        .navbar a { float: left; display: block; color: white; text-align: center; padding: 14px 16px; text-decoration: none; font-weight: bold; }
+        .navbar a:hover { background: #ddd; color: black; }
+        .navbar a.active { background: #007bff; color: white; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="navbar">
+            <a href="/" class="active">Mask Numbers</a>
+            <a href="/fill">Fill Text</a>
+            <a href="/json_to_csv">JSON to CSV</a>
+        </div>
+        <h1>PDF Number Masker</h1>
+        <p>Upload a PDF, draw boxes around the numbers you want to mask (e.g. contact numbers), and process. The last 4 digits will remain visible, and the rest will be replaced with 'X'.</p>
+        
+        <div class="controls">
+            <input type="file" id="file-input" accept="application/pdf">
+            <button id="upload-btn">Upload</button>
+            <span id="upload-status"></span>
+            
+            <div id="page-controls" class="hidden">
+                <button id="prev-page">Previous</button>
+                <span>Page: <span id="page-num"></span> / <span id="page-count"></span></span>
+                <button id="next-page">Next</button>
+                <button id="process-btn" style="margin-left: 20px; background-color: #28a745;">Process & Mask PDF</button>
+            </div>
+        </div>
+
+        <div id="pdf-container" class="hidden">
+            <canvas id="pdf-canvas"></canvas>
+            <canvas id="overlay"></canvas>
+            <div id="boxes-container"></div>
+        </div>
+        
+        <div id="review-controls" class="hidden" style="margin-top: 20px; padding: 15px; background: #fff3cd; border-radius: 5px; border: 1px solid #ffeeba;">
+            <h3 style="margin-top: 0;">Review Mode</h3>
+            <p>Reviewing file <strong id="review-file-index">1</strong> of <strong id="review-file-total">X</strong>: <span id="review-file-name" style="font-family: monospace;"></span></p>
+            <p style="font-size: 14px; color: #666;">Check the auto-selected boxes. You can draw new boxes, or click the red 'X' on a box to remove it.</p>
+            
+            <div style="margin-bottom: 15px; padding: 10px; background: #fff; border: 1px solid #ccc; border-radius: 4px; display: inline-block;">
+                <strong>Page Navigation: </strong>
+                <button id="review-prev-page">Previous Page</button>
+                <span>Page: <span id="review-page-num"></span> / <span id="review-page-count"></span></span>
+                <button id="review-next-page">Next Page</button>
+            </div>
+            
+            <br>
+            <strong>File Navigation: </strong>
+            <button id="review-prev-btn">Previous File</button>
+            <button id="review-next-btn">Next File</button>
+            <button id="review-finish-btn" style="margin-left: 20px; background-color: #28a745;">Finish & Process All</button>
+            <div id="review-status" style="margin-top: 10px; font-weight: bold;"></div>
+        </div>
+
+        <div id="result-container" class="hidden" style="margin-top: 20px;">
+            <h3>Processed PDF</h3>
+            <a id="download-link" href="#" target="_blank" download>Download Edited PDF</a>
+        </div>
+
+        <div id="bulk-container" class="hidden" style="margin-top: 30px; padding: 15px; background: #e9ecef; border-radius: 5px;">
+            <h3>Bulk Processing</h3>
+            <p>Select multiple PDFs to review and apply your drawn boxes.</p>
+            <label style="display:block; margin-bottom: 10px;">
+                Output Folder Name: 
+                <input type="text" id="bulk-folder-name" placeholder="e.g., Processed_Batch_1" style="padding: 5px; width: 250px;">
+            </label>
+            <input type="file" id="bulk-file-input" accept="application/pdf" multiple style="margin-bottom: 10px; display: block;">
+            <button id="bulk-process-btn" style="background-color: #17a2b8;">Start Review</button>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+    <script>
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+        
+        let pdfDoc = null;
+        let pageNum = 1;
+        let pageRendering = false;
+        let pageNumPending = null;
+        let scale = 1.5;
+        let canvas = document.getElementById('pdf-canvas');
+        let overlay = document.getElementById('overlay');
+        let ctx = canvas.getContext('2d');
+        let overlayCtx = overlay.getContext('2d');
+        let currentFilename = null;
+        
+        // Review Mode state
+        let isReviewMode = false;
+        let bulkFiles = [];
+        let currentBulkIndex = 0;
+        let bulkFileBoxes = [];
+        let templateBoxes = [];
+        
+        // Bounding boxes data
+        let boxes = []; // Array of {page: int, rect: [x0, y0, x1, y1]} in PDF coords
+        
+        // Drawing state
+        let isDrawing = false;
+        let startX, startY;
+
+        const uploadBtn = document.getElementById('upload-btn');
+        const fileInput = document.getElementById('file-input');
+        const uploadStatus = document.getElementById('upload-status');
+        const pdfContainer = document.getElementById('pdf-container');
+        const pageControls = document.getElementById('page-controls');
+
+        uploadBtn.addEventListener('click', async () => {
+            const file = fileInput.files[0];
+            if (!file) return alert('Please select a file');
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            uploadStatus.textContent = 'Uploading...';
+            try {
+                const res = await fetch('/upload', { method: 'POST', body: formData });
+                const data = await res.json();
+                if (data.success) {
+                    currentFilename = data.filename;
+                    uploadStatus.textContent = 'Uploaded successfully!';
+                    loadPdf(`/uploads/${currentFilename}`, false);
+                } else {
+                    uploadStatus.textContent = data.error || 'Upload failed';
+                }
+            } catch (err) {
+                uploadStatus.textContent = 'Error uploading file';
+            }
+        });
+
+        async function loadPdf(url, preserveBoxes = false) {
+            try {
+                pdfDoc = await pdfjsLib.getDocument(url).promise;
+                document.getElementById('page-count').textContent = pdfDoc.numPages;
+                document.getElementById('review-page-count').textContent = pdfDoc.numPages;
+                pdfContainer.classList.remove('hidden');
+                
+                if (!isReviewMode) {
+                    pageControls.classList.remove('hidden');
+                }
+                
+                if (!preserveBoxes) {
+                    boxes = []; // Reset boxes only if not preserving
+                } else if (isReviewMode) {
+                    // When loading a file in review mode, ensure boxes apply to ALL pages
+                    // by duplicating the template boxes for every page in the document
+                    // if they haven't been customized yet.
+                    // We check if the current boxes only have page 0 (from template)
+                    const hasMultiplePagesBoxes = boxes.some(b => b.page > 0);
+                    if (!hasMultiplePagesBoxes && pdfDoc.numPages > 1 && boxes.length > 0) {
+                        const templateBoxList = [...boxes];
+                        boxes = [];
+                        for (let p = 0; p < pdfDoc.numPages; p++) {
+                            templateBoxList.forEach(tb => {
+                                if (tb.page === 0) { // Only duplicate the original template boxes
+                                    boxes.push({
+                                        page: p,
+                                        rect: tb.rect,
+                                        canvasRect: { ...tb.canvasRect, p: p + 1 }
+                                    });
+                                }
+                            });
+                        }
+                        // Update the stored boxes for this file
+                        bulkFileBoxes[currentBulkIndex] = boxes;
+                    }
+                }
+                
+                pageNum = 1;
+                renderPage(pageNum);
+            } catch (err) {
+                console.error(err);
+                alert('Error loading PDF');
+            }
+        }
+
+        async function renderPage(num) {
+            pageRendering = true;
+            const page = await pdfDoc.getPage(num);
+            const viewport = page.getViewport({ scale: scale });
+
+            canvas.height = viewport.height;
+            canvas.width = viewport.width;
+            overlay.height = viewport.height;
+            overlay.width = viewport.width;
+
+            const renderContext = {
+                canvasContext: ctx,
+                viewport: viewport
+            };
+
+            await page.render(renderContext).promise;
+            pageRendering = false;
+            if (pageNumPending !== null) {
+                renderPage(pageNumPending);
+                pageNumPending = null;
+            }
+
+            document.getElementById('page-num').textContent = num;
+            document.getElementById('review-page-num').textContent = num;
+            drawBoxesForCurrentPage(viewport);
+        }
+
+        function queueRenderPage(num) {
+            if (pageRendering) {
+                pageNumPending = num;
+            } else {
+                renderPage(num);
+            }
+        }
+
+        document.getElementById('prev-page').addEventListener('click', () => {
+            if (pageNum <= 1) return;
+            pageNum--;
+            queueRenderPage(pageNum);
+        });
+
+        document.getElementById('next-page').addEventListener('click', () => {
+            if (pageNum >= pdfDoc.numPages) return;
+            pageNum++;
+            queueRenderPage(pageNum);
+        });
+        
+        // Review Mode Page Navigation
+        document.getElementById('review-prev-page').addEventListener('click', () => {
+            if (pageNum <= 1) return;
+            pageNum--;
+            queueRenderPage(pageNum);
+        });
+
+        document.getElementById('review-next-page').addEventListener('click', () => {
+            if (pageNum >= pdfDoc.numPages) return;
+            pageNum++;
+            queueRenderPage(pageNum);
+        });
+
+        // Drawing Logic
+        overlay.addEventListener('mousedown', (e) => {
+            isDrawing = true;
+            const rect = overlay.getBoundingClientRect();
+            startX = e.clientX - rect.left;
+            startY = e.clientY - rect.top;
+        });
+
+        overlay.addEventListener('mousemove', (e) => {
+            if (!isDrawing) return;
+            const rect = overlay.getBoundingClientRect();
+            const currentX = e.clientX - rect.left;
+            const currentY = e.clientY - rect.top;
+            
+            overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+            overlayCtx.strokeStyle = 'red';
+            overlayCtx.lineWidth = 2;
+            overlayCtx.setLineDash([5, 5]);
+            overlayCtx.strokeRect(startX, startY, currentX - startX, currentY - startY);
+        });
+
+        overlay.addEventListener('mouseup', async (e) => {
+            if (!isDrawing) return;
+            isDrawing = false;
+            overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+
+            const rect = overlay.getBoundingClientRect();
+            const endX = e.clientX - rect.left;
+            const endY = e.clientY - rect.top;
+
+            // Ensure valid rect
+            const width = Math.abs(endX - startX);
+            const height = Math.abs(endY - startY);
+            if (width < 5 || height < 5) return; // Too small
+
+            const minX = Math.min(startX, endX);
+            const minY = Math.min(startY, endY);
+            const maxX = Math.max(startX, endX);
+            const maxY = Math.max(startY, endY);
+
+            // Convert canvas coordinates to PyMuPDF points (top-left origin)
+            const page = await pdfDoc.getPage(pageNum);
+            const viewport = page.getViewport({ scale: scale });
+            
+            // PyMuPDF uses unscaled points, top-left origin.
+            // Canvas uses scaled pixels, top-left origin.
+            // So we just divide by the scale.
+            const pdfX0 = minX / scale;
+            const pdfY0 = minY / scale;
+            const pdfX1 = maxX / scale;
+            const pdfY1 = maxY / scale;
+
+            boxes.push({
+                page: pageNum - 1, // PyMuPDF uses 0-based page index
+                rect: [pdfX0, pdfY0, pdfX1, pdfY1],
+                canvasRect: { x: minX, y: minY, w: width, h: height, p: pageNum }
+            });
+            
+            if (isReviewMode) {
+                bulkFileBoxes[currentBulkIndex] = boxes;
+            }
+
+            drawBoxesForCurrentPage(viewport);
+            if (!isReviewMode) {
+                document.getElementById('bulk-container').classList.remove('hidden'); // Show bulk container
+            }
+        });
+
+        function drawBoxesForCurrentPage(viewport) {
+            const container = document.getElementById('boxes-container');
+            container.innerHTML = ''; // Clear previous
+
+            boxes.forEach((box, index) => {
+                if (box.canvasRect.p === pageNum) {
+                    const div = document.createElement('div');
+                    div.className = 'box';
+                    div.style.left = box.canvasRect.x + 'px';
+                    div.style.top = box.canvasRect.y + 'px';
+                    div.style.width = box.canvasRect.w + 'px';
+                    div.style.height = box.canvasRect.h + 'px';
+                    div.style.pointerEvents = 'auto'; // allow clicking the box elements
+                    
+                    // Add close button
+                    const closeBtn = document.createElement('span');
+                    closeBtn.className = 'box-close';
+                    closeBtn.innerHTML = '&times;';
+                    closeBtn.title = "Remove this box";
+                    
+                    closeBtn.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        boxes.splice(index, 1);
+                        if (isReviewMode) {
+                            bulkFileBoxes[currentBulkIndex] = boxes;
+                        }
+                        drawBoxesForCurrentPage(viewport);
+                    });
+                    
+                    div.appendChild(closeBtn);
+                    container.appendChild(div);
+                }
+            });
+        }
+
+        // Process button
+        document.getElementById('process-btn').addEventListener('click', async () => {
+            if (!currentFilename) return alert('No file uploaded');
+            if (boxes.length === 0) return alert('Please draw at least one box to mask');
+
+            const btn = document.getElementById('process-btn');
+            btn.textContent = 'Processing...';
+            btn.disabled = true;
+
+            try {
+                const res = await fetch('/process', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        filename: currentFilename,
+                        boxes: boxes.map(b => ({ page: b.page, rect: b.rect }))
+                    })
+                });
+                const data = await res.json();
+                
+                if (data.success) {
+                    const resultContainer = document.getElementById('result-container');
+                    const downloadLink = document.getElementById('download-link');
+                    downloadLink.href = data.output_url;
+                    resultContainer.classList.remove('hidden');
+                    alert('Processing complete!');
+                } else {
+                    alert('Error: ' + data.error);
+                }
+            } catch (err) {
+                console.error(err);
+                alert('Error processing file');
+            } finally {
+                btn.textContent = 'Process & Mask PDF';
+                btn.disabled = false;
+            }
+        });
+
+        // Bulk process (Review) button
+        document.getElementById('bulk-process-btn').addEventListener('click', async () => {
+            const folderName = document.getElementById('bulk-folder-name').value.trim();
+            const files = document.getElementById('bulk-file-input').files;
+            
+            if (!folderName) return alert('Please enter a folder name');
+            if (files.length === 0) return alert('Please select at least one PDF for bulk processing');
+
+            // Initialize review mode
+            templateBoxes = JSON.parse(JSON.stringify(boxes)); // Save current boxes as a template
+            bulkFiles = Array.from(files);
+            
+            // Deep copy template boxes for each file so they can be modified independently
+            bulkFileBoxes = bulkFiles.map(() => JSON.parse(JSON.stringify(templateBoxes)));
+            
+            currentBulkIndex = 0;
+            isReviewMode = true;
+
+            // Hide normal controls, show review controls
+            document.querySelector('.controls').classList.add('hidden');
+            document.getElementById('bulk-container').classList.add('hidden');
+            document.getElementById('review-controls').classList.remove('hidden');
+
+            loadReviewFile(0);
+        });
+        
+        function loadReviewFile(index) {
+            document.getElementById('review-file-index').textContent = index + 1;
+            document.getElementById('review-file-total').textContent = bulkFiles.length;
+            document.getElementById('review-file-name').textContent = bulkFiles[index].name;
+            
+            document.getElementById('review-prev-btn').disabled = index === 0;
+            
+            if (index === bulkFiles.length - 1) {
+                document.getElementById('review-next-btn').classList.add('hidden');
+            } else {
+                document.getElementById('review-next-btn').classList.remove('hidden');
+            }
+
+            boxes = bulkFileBoxes[index];
+            const fileUrl = URL.createObjectURL(bulkFiles[index]);
+            loadPdf(fileUrl, true);
+        }
+
+        document.getElementById('review-prev-btn').addEventListener('click', () => {
+            if (currentBulkIndex > 0) {
+                currentBulkIndex--;
+                loadReviewFile(currentBulkIndex);
+            }
+        });
+
+        document.getElementById('review-next-btn').addEventListener('click', () => {
+            if (currentBulkIndex < bulkFiles.length - 1) {
+                currentBulkIndex++;
+                loadReviewFile(currentBulkIndex);
+            }
+        });
+
+        document.getElementById('review-finish-btn').addEventListener('click', async () => {
+            const folderName = document.getElementById('bulk-folder-name').value.trim();
+            const btn = document.getElementById('review-finish-btn');
+            const status = document.getElementById('review-status');
+            
+            btn.textContent = 'Processing All...';
+            btn.disabled = true;
+            status.innerHTML = 'Uploading and processing ' + bulkFiles.length + ' files...';
+
+            const formData = new FormData();
+            formData.append('folder_name', folderName);
+            
+            // Send the specific boxes for each file
+            // Now sending the full box objects (including 'page' property) instead of just rects
+            const allBoxesData = bulkFileBoxes.map(fileBoxes => fileBoxes.map(b => ({
+                page: b.page,
+                rect: b.rect
+            })));
+            formData.append('boxes', JSON.stringify(allBoxesData));
+            
+            for (let i = 0; i < bulkFiles.length; i++) {
+                formData.append('files', bulkFiles[i]);
+            }
+
+            try {
+                const res = await fetch('/bulk_process', {
+                    method: 'POST',
+                    body: formData
+                });
+                const data = await res.json();
+                
+                if (data.success) {
+                    status.innerHTML = `<span style="color: green;">Successfully processed and saved to folder: ${data.folder_path}</span><br><br><a href="${data.zip_url}" download style="background: #28a745; color: white; padding: 8px 16px; text-decoration: none; border-radius: 4px; display: inline-block; margin-top:10px;">Download ZIP Archive</a>`;
+                } else {
+                    status.innerHTML = `<span style="color: red;">Error: ${data.error}</span>`;
+                }
+            } catch (err) {
+                console.error(err);
+                status.innerHTML = `<span style="color: red;">Error processing bulk files</span>`;
+            } finally {
+                btn.textContent = 'Finish & Process All';
+                btn.disabled = false;
+            }
+        });
+    </script>
+</body>
+</html>
